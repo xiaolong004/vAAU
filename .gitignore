@@ -1,0 +1,44 @@
+# ---- Python 字节码 / 缓存 ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- 打包产物 ----
+# 注意：GUI/build/ 存放 PyInstaller 打包脚本(*.spec / build_exe.ps1 / rthook)，
+# 属于源码必须入库；这里只忽略打包生成的中间目录与可执行产物。
+GUI/build/build/
+GUI/build/dist/
+GUI/dist/
+build/
+dist/
+*.exe
+*.manifest
+
+# ---- 仿真运行产物 ----
+# 仿真脚本产出的单文件报告、导出数据、日志
+*.log
+output/
+outputs/
+result/
+results/
+*.tmp
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- 本地环境 ----
+.env
+.env.local

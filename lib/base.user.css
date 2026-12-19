@@ -1,0 +1,54 @@
+/* ============ 有序列表分层编号：1 / 1.1 / 1.1.1 ============ */
+#write ol {
+    list-style-type: none;
+    counter-reset: item;
+    padding-left: 2.6em;
+}
+#write ol > li {
+    counter-increment: item;
+    position: relative;
+}
+#write ol > li::before {
+    content: counters(item, ".") ".";
+    position: absolute;
+    right: calc(100% + 0.5em);
+    white-space: nowrap;
+}
+
+/* ============ 表格 ============ */
+
+/* 单列宽 / 单行高：拖动单元格右下角的小手柄。
+   实测 Blink：resize:both + overflow:auto 会在单元格右下角绘制手柄，
+   拖动改变该单元格 width → 改变整列宽；height → 改变整行高。 */
+#write table.md-table th,
+#write table.md-table td {
+    overflow: auto;
+    resize: both;
+}
+
+/* 整张表格：拖动表格外层 figure 的右下角，同时改变整表宽、高。
+   把最右下角单元格的缩放关掉，避免与整表手柄重叠。
+   注意：最后一列仍可通过其表头单元格（thead 的 th:last-child）拖动改宽。 */
+#write figure:has(> table) {
+    display: block;
+    resize: both;
+    overflow: auto;
+    min-width: 200px;
+    min-height: 60px;
+}
+#write figure:has(> table) table.md-table tr:last-child td:last-child {
+    resize: none;
+    overflow: visible;
+}
+
+/* ============ 数学公式 ============ */
+/* 独立公式略放大；行内公式比正文大 2 号（+2pt，约 18.7px，随正文字号联动） */
+#write mjx-container {
+    color: inherit;
+}
+#write mjx-container[display="true"] {
+    font-size: 1.06em;
+}
+#write mjx-container:not([display="true"]) {
+    font-size: calc(1em + 2pt);
+}

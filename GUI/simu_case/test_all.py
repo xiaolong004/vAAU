@@ -650,7 +650,7 @@ def _md_open(path: Path):
     return md
 
 
-TOOL_NAME = "vAAU全链路仿真工具 V1.3版本"  # 与 GUI 帮助页显示的工具名/版本一致
+TOOL_NAME = "vAAU全链路仿真工具 V1.4版本"  # 与 GUI 帮助页显示的工具名/版本一致
 
 
 def iter_free_paths(path: Path):

@@ -7,22 +7,29 @@
   2. 测试：用例选择 + 最多 A、B 两个遍历参数 + 输出设置
   3. 结果：运行日志 + 结果文件列表
   4. 帮助：工具版本/作者/链路原理说明与模块框架图
+整体方案：参数设置页顶部下拉选择「标准NR协议AAU」/「理想大规模阵列仿真NTN基站」，
+      两方案共用同一套参数页，但底层分别指向独立的 Python 参数表与整体函数；
+      NTN 整体函数暂未实现（占位）。
+任务跟踪：标题栏「项目管理 / 任务跟踪」打开看板窗口，自动记录每次测试的状态、进度、
+      已用时与预估时间，超出预算仅标红提示，不终止仿真。
 执行：点击「开始测试」以子进程方式调用 simu_case/ 下对应用例脚本，实时回传日志、
       支持中途停止；结果（<文件名>.pdf / <文件名>.html 单文件）直接保存到结果目录/
 用法：
   py -3 GUI/vaau_gui.py          启动界面
   py -3 GUI/vaau_gui.py --shot   界面渲染图（截图保存后自动退出）
 作者：RCH系统部算法团队 戴征坚
-版本：V1.3
+版本：V1.4
 日期：2026/12/02
 """
 
 # region 导入库
 import argparse
+import copy
 import ctypes
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -30,6 +37,8 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
+
+from vaau_tasks import TaskStore, TaskWindow
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(1)  # 高分屏清晰显示
@@ -98,6 +107,10 @@ CASE_HINTS = {  # 界面备注：预估运行时间 = 本机实测（6 进程）
     "TC-15": "（预估运行时间：57分钟）",
     "TC-16": "（预估运行时间：9分钟）",
 }
+CASE_BUDGET_S = {  # 任务跟踪窗口的时间预算：由 CASE_HINTS 的「预估运行时间：N分钟」解析
+    cid: int(re.search(r"(\d+)\s*分钟", hint).group(1)) * 60
+    for cid, hint in CASE_HINTS.items() if re.search(r"(\d+)\s*分钟", hint)
+}
 SCAN_PARAMS = [  # A/B 可选遍历参数（显示名, 键, 示例取值）
     ("流数 n_port", "n_port", "1,2,4,6,8"),
     ("天线数 n_ant", "n_ant", "8,16,32,64"),
@@ -129,6 +142,11 @@ TAG_PREFIX = {  # 用例名短名前缀（与 test_all._TAG_PREFIX 一致）
     "snr_pinv": "snrpinv", "zf_flag": "zf",
 }
 CASE_POINTS = {"TC-15": 76}  # 多流程用例的固定仿真点数（脚本内部流程1~4）
+
+# 参数设置页「整体仿真方案」下拉栏：每个方案对应独立的参数表与整体函数（页面结构共用）
+SCHEME_NR_AAU = "标准NR协议AAU"
+SCHEME_NTN_IDEAL = "理想大规模阵列仿真NTN基站"
+SCHEME_CHOICES = (SCHEME_NR_AAU, SCHEME_NTN_IDEAL)
 
 if getattr(sys, "frozen", False):  # 打包后：用例脚本在 _MEIPASS/simu_case；报告默认输出到 exe 同目录
     PROJECT_ROOT = GUI_DIR
@@ -226,8 +244,22 @@ PARAM_LAYOUT = [  # 参数设置页列布局：每列 = [(组标题, 分类, 起
 ]
 
 _MISSING = object()  # 哨兵：标记 BASELINE 中不存在的键
-PARAM_TYPES = {(cat, key): typ for cat, lst in PARAM_DESC.items()
-               for key, _, typ in lst}  # (分类, 键) -> 参数类型
+
+# 两个整体方案共用同一套参数页，但底层指向各自独立的 Python 参数表：
+# 后续改 NTN 参数时直接修改 NTN_IDEAL_* 表，不会影响标准NR协议AAU。
+NTN_IDEAL_BASELINE = copy.deepcopy(BASELINE)
+NTN_IDEAL_PARAM_DESC = copy.deepcopy(PARAM_DESC)
+NTN_IDEAL_PARAM_LAYOUT = copy.deepcopy(PARAM_LAYOUT)
+PARAM_TABLE_NR_AAU = {"baseline": BASELINE, "desc": PARAM_DESC, "layout": PARAM_LAYOUT}
+PARAM_TABLE_NTN_IDEAL = {"baseline": NTN_IDEAL_BASELINE,
+                         "desc": NTN_IDEAL_PARAM_DESC, "layout": NTN_IDEAL_PARAM_LAYOUT}
+PARAM_TABLES = {
+    SCHEME_NR_AAU: PARAM_TABLE_NR_AAU,
+    SCHEME_NTN_IDEAL: PARAM_TABLE_NTN_IDEAL,
+}  # 整体方案 -> 独立参数表
+PARAM_TYPES = {scheme: {(cat, key): typ for cat, lst in table["desc"].items()
+                        for key, _, typ in lst}
+               for scheme, table in PARAM_TABLES.items()}  # 方案 -> (分类, 键) -> 参数类型
 
 
 def _eq_val(a, b):
@@ -290,7 +322,12 @@ class VaauGui:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.entries = {}  # (分类, 键) -> 控件
-        root.title("vAAU 下行全链路仿真测试工具  V1.3")
+        self._scheme_entries = {}  # 方案 -> 该方案参数页的 entries（两方案各自独立）
+        self._task_store = TaskStore()  # 运行任务看板（项目管理/任务跟踪窗口共用）
+        self._task_win = None  # 任务跟踪窗口单实例
+        self._task_id = None  # 当前运行中的任务编号
+        self._stop_requested = False  # 用户是否点击了「停止」
+        root.title("vAAU 下行全链路仿真测试工具  V1.4")
         root.geometry("1400x840")
         root.minsize(1280, 720)
         root.configure(bg="#f0f2f5")
@@ -318,9 +355,27 @@ class VaauGui:
     def _build_header(self):
         head = tk.Frame(self.root, bg="#1f3b57")
         head.pack(fill="x")
-        tk.Label(head, text="vAAU 下行全链路仿真测试工具  V1.3", bg="#1f3b57",
+        tk.Label(head, text="vAAU 下行全链路仿真测试工具  V1.4", bg="#1f3b57",
                  fg="white", font=FONT_TITLE).pack(side="left", padx=14, pady=8)
+        tk.Button(head, text="项目管理 / 任务跟踪", font=("Microsoft YaHei", 10, "bold"),
+                  fg="#1f3b57", bg="#ffeb3b", activebackground="#fff59d",
+                  activeforeground="#1f3b57", relief="raised", bd=1, padx=10, pady=2,
+                  cursor="hand2", command=self._open_task_window).pack(side="right", padx=14)
     # endregion
+
+    def _open_task_window(self):
+        """打开（或前置）「项目管理 · 任务跟踪」窗口；同一时间只保留一个实例。"""
+        if self._task_win is not None and self._task_win.winfo_exists():
+            self._task_win.deiconify()
+            self._task_win.lift()
+            self._task_win.focus_set()
+            return
+        self._task_win = TaskWindow(self.root, self._task_store,
+                                    on_close=self._on_task_window_closed)
+
+    def _on_task_window_closed(self):
+        """任务跟踪窗口关闭后的回调：清除引用，再次点击可重新打开。"""
+        self._task_win = None
 
     # region 主笔记本（参数设置 / 测试 / 结果）
     def _build_notebook(self):
@@ -340,7 +395,39 @@ class VaauGui:
         self._build_help_tab()
 
     def _build_param_tab(self):
-        sf = ScrollFrame(self.tab_param)
+        top = ttk.Frame(self.tab_param)
+        top.pack(fill="x", padx=14, pady=(10, 0))
+        ttk.Label(top, text="整体仿真方案：", font=FONT_BOLD).pack(side="left")
+        self.scheme_var = tk.StringVar(value=SCHEME_NR_AAU)
+        self.scheme_cb = ttk.Combobox(top, textvariable=self.scheme_var, state="readonly",
+                                      values=list(SCHEME_CHOICES), width=32, font=FONT)
+        self.scheme_cb.pack(side="left", padx=(4, 8))
+        self.scheme_cb.bind("<<ComboboxSelected>>", self._on_scheme_change)
+        ttk.Label(top, text="同一参数页，按方案切换底层参数表与整体函数",
+                  foreground="#666666", font=FONT).pack(side="left")
+
+        self.param_host = ttk.Frame(self.tab_param)  # 方案内容区：同一位置切换不同方案页
+        self.param_host.pack(fill="both", expand=True, padx=2, pady=(4, 2))
+        self.param_host.rowconfigure(0, weight=1)
+        self.param_host.columnconfigure(0, weight=1)
+        self.param_pages = {scheme: self._build_param_page(scheme) for scheme in SCHEME_CHOICES}
+        for page in self.param_pages.values():
+            page.grid(row=0, column=0, sticky="nsew")
+        self.param_pages[SCHEME_NTN_IDEAL].grid_remove()  # 初始显示标准NR协议AAU参数页
+        self.param_pages[SCHEME_NR_AAU].tkraise()
+        self.entries = self._scheme_entries[SCHEME_NR_AAU]
+
+    def _build_param_page(self, scheme: str):
+        """按方案对应的 Python 参数表构建参数页。
+
+        两个方案使用同一套页面结构，但各自读取 PARAM_TABLES[scheme] 的
+        baseline/desc/layout，并写入各自独立的 entries，互不串值。
+        """
+        table = PARAM_TABLES[scheme]
+        entries = {}
+        self._scheme_entries[scheme] = entries
+        page = ttk.Frame(self.param_host)
+        sf = ScrollFrame(page)
         sf.pack(fill="both", expand=True, padx=6, pady=6)
         wrap = sf.inner
         wrap.columnconfigure(0, weight=1)
@@ -351,7 +438,7 @@ class VaauGui:
         cols = ttk.Frame(wrap)
         cols.grid(row=1, column=0, sticky="nsew", pady=4)
         cols.rowconfigure(0, weight=1)
-        for gi, groups in enumerate(PARAM_LAYOUT):
+        for gi, groups in enumerate(table["layout"]):
             col = ttk.Frame(cols)
             col.grid(row=0, column=gi, sticky="nsew", padx=4, pady=4)
             for title, cat, a, b in groups:
@@ -363,13 +450,32 @@ class VaauGui:
                           command=lambda c=cat: self._reset_group(c)).pack(side="left", padx=(8, 0))
                 grp = ttk.LabelFrame(col, labelwidget=head, padding=10)
                 grp.pack(fill="x", pady=2)
-                for k, (key, label, typ) in enumerate(PARAM_DESC[cat][a:b]):
-                    self._add_param_row(grp, cat, key, label, typ)
-            for c in range(len(PARAM_LAYOUT)):
+                for k, (key, label, typ) in enumerate(table["desc"][cat][a:b]):
+                    self._add_param_row(grp, cat, key, label, typ, entries)
+            for c in range(len(table["layout"])):
                 cols.columnconfigure(c, weight=1)
         sf.bind_wheel()
+        return page
 
-    def _add_param_row(self, parent, cat, key, label, typ):
+    def _on_scheme_change(self, event=None):
+        """下拉切换整体方案：显示同一参数页，并切换到该方案独立的参数表/entries。"""
+        scheme = self.scheme_var.get()
+        if scheme not in self.param_pages:
+            return
+        for name, page in self.param_pages.items():
+            if name == scheme:
+                page.grid()
+                page.tkraise()
+            else:
+                page.grid_remove()  # 取消映射，避免隐藏页误响应滚轮
+        self.entries = self._scheme_entries[scheme]  # 后续采集/重置指向当前方案参数表
+        if hasattr(self, "log_txt"):
+            self.log(f"[整体方案] 已切换为：{scheme}")
+        if (hasattr(self, "state_var") and getattr(self, "_proc", None) is None
+                and scheme == SCHEME_NR_AAU and self.state_var.get() == "NTN 整体函数待实现"):
+            self.state_var.set("就绪")
+
+    def _add_param_row(self, parent, cat, key, label, typ, entries):
         row = ttk.Frame(parent)
         row.pack(fill="x", pady=1)
         ttk.Label(row, text=label, width=30, anchor="w", font=FONT).pack(side="left")
@@ -377,33 +483,34 @@ class VaauGui:
             var = tk.BooleanVar(value=False)
             cb = ttk.Checkbutton(row, variable=var)
             cb.pack(side="left")
-            self.entries[(cat, key)] = var
+            entries[(cat, key)] = var
         elif typ == "choice":
             var = tk.StringVar()
             cb = ttk.Combobox(row, textvariable=var, values=["16qam", "64qam", "256qam"],
                               width=27, state="readonly", font=FONT)
             cb.pack(side="left")
-            self.entries[(cat, key)] = var
+            entries[(cat, key)] = var
         else:
             var = tk.StringVar()
             e = ttk.Entry(row, textvariable=var, width=27, font=FONT)
             e.pack(side="left")
-            self.entries[(cat, key)] = var
+            entries[(cat, key)] = var
 
     def _reset_group(self, cat):
-        """把某个字典（OFDM/MIMO/TRANS）下所有参数恢复为 BASELINE 默认值。
+        """把当前方案参数表中某个字典（OFDM/MIMO/TRANS）恢复为默认值。
 
         Args:
             cat (str): 分类（OFDM/MIMO/TRANS）。
 
         Author: 戴征坚
         """
-        if cat not in BASELINE:
+        baseline = PARAM_TABLES[self.scheme_var.get()]["baseline"]
+        if cat not in baseline:
             return
         for (c, key), var in list(self.entries.items()):
-            if c != cat or key not in BASELINE[cat]:
+            if c != cat or key not in baseline[cat]:
                 continue
-            val = BASELINE[cat][key]
+            val = baseline[cat][key]
             if isinstance(var, tk.BooleanVar):
                 var.set(bool(val))
             else:
@@ -564,7 +671,7 @@ class VaauGui:
         ver_bar.pack(side="left")
         tk.Label(ver_bar, text="vAAU全链路仿真工具", bg="#1f3b57", fg="white",
                  font=("Microsoft YaHei", 15, "bold")).pack(side="left", padx=(14, 8), pady=8)
-        tk.Label(ver_bar, text="V1.3版本", bg="#ff9800", fg="white", padx=10, pady=2,
+        tk.Label(ver_bar, text="V1.4版本", bg="#ff9800", fg="white", padx=10, pady=2,
                  font=("Microsoft YaHei", 15, "bold")).pack(side="left", padx=(0, 14), pady=8)
         tk.Button(top_bar, text="点击打开vAAU软件说明.pdf", font=("Microsoft YaHei", 13, "bold"),
                   fg="#1f3b57", bg="#ffeb3b", activebackground="#fff59d",
@@ -596,22 +703,24 @@ class VaauGui:
     def _build_statusbar(self):
         bar = tk.Frame(self.root, bg="#dde3ea")
         bar.pack(fill="x", side="bottom")
-        tk.Label(bar, text="RCH系统部算法团队 戴征坚  ·  vAAU全链路仿真工具 V1.3",
+        tk.Label(bar, text="RCH系统部算法团队 戴征坚  ·  vAAU全链路仿真工具 V1.4",
                  bg="#dde3ea", fg="#444444", font=FONT).pack(side="left", padx=10, pady=2)
     # endregion
 
     # region 行为（骨架）
     def _load_defaults(self):
-        for cat, d in BASELINE.items():
-            for key, val in d.items():
-                var = self.entries.get((cat, key))
-                if var is None:
-                    continue
-                if isinstance(var, tk.BooleanVar):
-                    var.set(bool(val))
-                else:
-                    var.set("" if val is None else ", ".join(str(x) for x in val)
-                            if isinstance(val, list) else str(val))
+        for scheme, table in PARAM_TABLES.items():
+            entries = self._scheme_entries.get(scheme, {})
+            for cat, d in table["baseline"].items():
+                for key, val in d.items():
+                    var = entries.get((cat, key))
+                    if var is None:
+                        continue
+                    if isinstance(var, tk.BooleanVar):
+                        var.set(bool(val))
+                    else:
+                        var.set("" if val is None else ", ".join(str(x) for x in val)
+                                if isinstance(val, list) else str(val))
         self.case_var.set(CASES[0][0])
         self._on_case()
 
@@ -737,11 +846,27 @@ class VaauGui:
                             f"（合理区间 {lo}~{hi}）：{bad}。")
         return errs
 
+    def _overall_functions(self):
+        """整体方案 -> 整体函数 的分发表（下拉栏每个选项对应一个整体函数）。"""
+        return {
+            SCHEME_NR_AAU: self._run_standard_nr_aau,
+            SCHEME_NTN_IDEAL: self._run_ntn_ideal_array,
+        }
+
     def _on_run(self):
-        """启动所选用例的 simu_case/ 脚本子进程，实时回传日志与进度。"""
+        """点击「开始测试」：按参数设置页所选的整体方案分发到对应整体函数。"""
         if getattr(self, "_proc", None) is not None:
             self.log("已有测试在运行，请先停止。")
             return
+        scheme = self.scheme_var.get()
+        func = self._overall_functions().get(scheme)
+        if func is None:
+            self.log(f"未知整体方案：{scheme}")
+            return
+        func()
+
+    def _run_standard_nr_aau(self):
+        """标准NR协议AAU整体函数：启动所选用例的 simu_case/ 脚本子进程。"""
         case_id = self.case_var.get()
         script = CASE_SCRIPTS.get(case_id)
         if script is None:
@@ -806,11 +931,17 @@ class VaauGui:
         self._done = 0
         self._total = self._case_total(case_id)
         self._t0 = time.time()
+        self._stop_requested = False
+        self._task_id = self._task_store.add(
+            f"{case_id} · {self._case_name(case_id)}", owner=SCHEME_NR_AAU,
+            budget_s=CASE_BUDGET_S.get(case_id), total=self._total)  # 登记任务看板
+        self._task_store.start(self._task_id)
         self._queue = queue.Queue()
         threading.Thread(target=self._read_proc, daemon=True).start()
 
         self.btn_run.config(state="disabled")
         self.btn_stop.config(state="normal")
+        self.scheme_cb.config(state="disabled")  # 运行中锁定整体方案，避免切换造成上下文错位
         self.pbar.config(mode="determinate", maximum=max(self._total, 1), value=0)
         self.state_var.set("运行中…")
         self.log(f"[{case_id}] 开始执行：{script}（共 {self._total} 点）")
@@ -820,6 +951,16 @@ class VaauGui:
             self.log(f"[{case_id}] 已带入参数设置页修改项：{over}")
         self.log(f"[{case_id}] 输出目录：{outdir}")
         self.root.after(100, self._poll_proc)
+
+    def _run_ntn_ideal_array(self):
+        """理想大规模阵列仿真NTN基站整体函数（占位，待实现）。
+
+        与标准NR协议AAU走独立的整体函数入口，参数来自 NTN 独立参数表；
+        当前整体函数尚未实现，不启动 NR 用例子进程，仅提示。
+        """
+        self.log(f"[{SCHEME_NTN_IDEAL}] 整体函数待实现，暂不执行仿真（参数来自 NTN 独立参数表）。")
+        if getattr(self, "_proc", None) is None:
+            self.state_var.set("NTN 整体函数待实现")
 
     def _read_proc(self):
         """后台线程：逐行读取子进程输出，放入队列；结束后放入哨兵 None。"""
@@ -860,12 +1001,19 @@ class VaauGui:
             if self._total > 0:
                 self.pbar.config(value=min(self._done, self._total))
                 self.state_var.set(f"运行中… {min(self._done, self._total)}/{self._total}")
+            if self._task_id is not None:
+                self._task_store.set_progress(self._task_id, self._done, self._total)
 
     def _finish_run(self):
         """子进程结束后：清理配置文件、按 PDF 勾选保留报告、刷新文件列表。"""
         proc = self._proc
         self._proc = None
         rc = proc.poll()
+        if self._task_id is not None:
+            task_status = ("cancelled" if self._stop_requested
+                           else "done" if rc == 0 else "failed")
+            self._task_store.finish(self._task_id, task_status)
+            self._task_id = None
         cfg = self._cfg_path
         self._cfg_path = None
         dur = time.time() - self._t0
@@ -887,7 +1035,11 @@ class VaauGui:
                     self.log(f"[{case_id}] 删除 {p.name} 失败：{e}")
         self.btn_run.config(state="normal")
         self.btn_stop.config(state="disabled")
-        if rc == 0:
+        self.scheme_cb.config(state="readonly")  # 本次运行结束，恢复方案下拉
+        if self._stop_requested:
+            self.state_var.set(f"已停止（{dur:.0f}s）")
+            self.log(f"[{case_id}] 已停止，耗时 {dur:.0f}s。")
+        elif rc == 0:
             self.state_var.set(f"完成（{dur:.0f}s）")
             self.log(f"[{case_id}] 执行完成，耗时 {dur:.0f}s。")
         else:
@@ -901,6 +1053,7 @@ class VaauGui:
         if proc is None:
             self.log("当前没有正在运行的测试。")
             return
+        self._stop_requested = True
         self.log("正在停止测试进程…")
         try:
             subprocess.run(["taskkill", "/pid", str(proc.pid), "/T", "/F"],
@@ -917,19 +1070,28 @@ class VaauGui:
                                capture_output=True, timeout=10)
             except Exception:
                 pass
+        if self._task_win is not None:
+            try:
+                self._task_win.destroy()
+            except tk.TclError:
+                pass
+            self._task_win = None
         self.root.destroy()
 
     def _collect_params(self):
-        """收集参数设置页中相对默认值有改动的参数，返回 {分类: {键: 值}}。
+        """收集当前方案参数页中相对其参数表默认值有改动的参数，返回 {分类: {键: 值}}。
 
         Returns:
             over (dict): 有改动的参数覆盖项；无改动返回空 dict。
         """
+        scheme = self.scheme_var.get()
+        baseline = PARAM_TABLES[scheme]["baseline"]  # 当前方案独立参数表
+        types = PARAM_TYPES[scheme]
         over = {}
         for (cat, key), var in self.entries.items():
-            default = BASELINE.get(cat, {}).get(key, _MISSING)
+            default = baseline.get(cat, {}).get(key, _MISSING)
             try:
-                val = self._entry_value(var, PARAM_TYPES.get((cat, key), "str"))
+                val = self._entry_value(var, types.get((cat, key), "str"))
             except (ValueError, TypeError) as e:
                 self.log(f"参数 {key} 解析失败，本次已跳过：{e}")
                 continue

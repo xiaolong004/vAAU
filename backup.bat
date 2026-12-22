@@ -97,7 +97,8 @@ if errorlevel 1 (
 echo.
 echo === 3/3 校验远端与本地一致 ===
 for /f "tokens=1" %%h in ('git rev-parse HEAD') do set "LOCAL=%%h"
-for /f "tokens=1" %%h in ('git -c http.https://github.com.proxy=%PROXY% ls-remote origin refs/heads/%BRANCH%') do set "REMOTE=%%h"
+rem 说明：此处依赖上方 GIT_CONFIG_GLOBAL 中的 https://github.com 代理配置；for /f 内 -c 参数会被 cmd 拆词
+for /f "tokens=1" %%h in ('git ls-remote origin refs/heads/%BRANCH%') do set "REMOTE=%%h"
 echo       本地 HEAD : %LOCAL%
 echo       远端 HEAD : %REMOTE%
 if /i "%LOCAL%"=="%REMOTE%" (
